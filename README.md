@@ -71,10 +71,17 @@ terraform apply
 
 ---
 
-## 📚 Documentation
+## 📚 Documentation & Single-Account Simulation
+- [ALL_PROJECT_08_SINGLE_FILE.md](ALL_PROJECT_08_SINGLE_FILE.md): **Complete Single-Account Landing Zone Simulation Reference** (all code, Phases 1–7, cost matrix, and commands in one file).
+- [docs/implementation-roadmap.md](docs/implementation-roadmap.md): 7-Phase Implementation Roadmap with cost guardrails.
+- [docs/phase-01-account-preparation.md](docs/phase-01-account-preparation.md): Read-only AWS CloudShell & PowerShell account audit guide.
 - [ARCHITECTURE.md](ARCHITECTURE.md): Detailed multi-account design and traffic flow.
 - [INTERVIEW-QUESTIONS.md](INTERVIEW-QUESTIONS.md): 5 deep-dive technical interview questions and answers.
 - [TROUBLESHOOTING.md](TROUBLESHOOTING.md): Production incident runbooks and debug steps.
+
+### Phase 1 Read-Only Check Scripts
+- CloudShell / Bash: [`scripts/phase1-account-prep.sh`](scripts/phase1-account-prep.sh)
+- Windows PowerShell: [`scripts/phase1-account-prep.ps1`](scripts/phase1-account-prep.ps1)
 
 ---
 

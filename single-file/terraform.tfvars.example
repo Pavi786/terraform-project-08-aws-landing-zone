@@ -1,0 +1,20 @@
+# Example variables for Single-Account Landing Zone Simulation
+aws_region               = "ap-southeast-1"
+environment              = "lz-sim"
+alert_email              = "your-email@example.com"
+monthly_budget_limit_usd = "5"
+force_destroy_log_bucket = true
+
+# Phase 4: AWS Config (~$0.003 per configuration item)
+enable_aws_config = true
+
+# Phase 5: Threat Detection (Check 30-day free trial eligibility before setting to true)
+enable_guardduty   = false
+enable_securityhub = false
+
+# Phase 6: FinOps Monthly Cost Alert (Free for first 2 budgets)
+enable_budgets = true
+
+# Phase 7 Optional Multi-Account Features (Keep false for Single-Account Simulation)
+enable_organizations   = false
+enable_transit_gateway = false

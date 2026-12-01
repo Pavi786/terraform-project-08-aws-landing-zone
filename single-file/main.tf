@@ -1,12 +1,20 @@
-﻿# ==============================================================================
-# PROJECT 08: ENTERPRISE AWS LANDING ZONE (SINGLE-FILE PRODUCTION BLUEPRINT)
+# ==============================================================================
+# PROJECT 08: AWS LANDING ZONE — SINGLE-ACCOUNT SIMULATION (PHASES 1–7)
 # Region: Configurable (Default: ap-southeast-1 Singapore)
-# Multi-Account Architecture: Organizations, OUs, SCP Guardrails, Log Archive,
-# Security Hub, GuardDuty, AWS Config, IAM Identity Center, Transit Gateway.
+#
+# Maps 1-to-1 to the 7-Phase Implementation Roadmap:
+#   Phase 1: Account Context & IAM Baseline
+#   Phase 2: Centralized Logging (Encrypted, Versioned, Private S3 Bucket)
+#   Phase 3: Audit Logging (CloudTrail Management Events -> S3 & CloudWatch)
+#   Phase 4: Configuration Compliance (AWS Config Recorder & Managed Rules)
+#   Phase 5: Threat Detection (GuardDuty & Security Hub - Cost-Guarded Toggles)
+#   Phase 6: Monitoring & FinOps (CloudWatch Alarms, SNS Alerts, AWS Budgets)
+#   Phase 7: Optional Multi-Account / Hub Extensions (Orgs, SCPs, Transit Gateway)
 # ==============================================================================
 
 terraform {
   required_version = ">= 1.5.0"
+
   required_providers {
     aws = {
       source  = "hashicorp/aws"
@@ -25,46 +33,87 @@ provider "aws" {
   default_tags {
     tags = {
       Project     = "terraform-project-08-aws-landing-zone"
+      Mode        = "Single-Account-Simulation"
       ManagedBy   = "Terraform"
-      Framework   = "AWS-Well-Architected-Landing-Zone"
       Environment = var.environment
     }
   }
 }
 
 # ------------------------------------------------------------------------------
-# VARIABLES & LOCALS
+# VARIABLES
 # ------------------------------------------------------------------------------
 variable "aws_region" {
   type        = string
-  description = "Target AWS deployment region"
+  description = "Target AWS region for the Single-Account Landing Zone simulation"
   default     = "ap-southeast-1"
 }
 
 variable "environment" {
   type        = string
-  description = "Environment identifier"
-  default     = "landing-zone"
+  description = "Environment label for resource naming and tags"
+  default     = "lz-sim"
 }
 
-variable "organization_name" {
+variable "alert_email" {
   type        = string
-  description = "Organization display identifier"
-  default     = "EnterpriseCloudCorp"
+  description = "Email address for CloudWatch Security Alerts and AWS Budgets notifications"
+  default     = "alerts@example.com"
 }
 
-variable "create_organization" {
+variable "monthly_budget_limit_usd" {
+  type        = string
+  description = "Monthly AWS FinOps budget limit in USD"
+  default     = "5"
+}
+
+variable "force_destroy_log_bucket" {
   type        = bool
-  description = "Whether to create the AWS Organization or use existing"
-  default     = false # Set to true if account is standalone root, false if already in an Org
+  description = "Set true for lab/demo so terraform destroy can clean up the S3 log bucket"
+  default     = true
+}
+
+# Cost-Controlled Feature Toggles
+variable "enable_aws_config" {
+  type        = bool
+  description = "Phase 4: Enable AWS Config recorder and compliance rules (~$0.003/item recorded)"
+  default     = true
+}
+
+variable "enable_guardduty" {
+  type        = bool
+  description = "Phase 5: Enable Amazon GuardDuty (Check 30-day free trial / regional pricing first)"
+  default     = false
+}
+
+variable "enable_securityhub" {
+  type        = bool
+  description = "Phase 5: Enable AWS Security Hub (Check 30-day free trial / regional pricing first)"
+  default     = false
+}
+
+variable "enable_budgets" {
+  type        = bool
+  description = "Phase 6: Enable AWS Budgets monthly FinOps cost alert"
+  default     = true
+}
+
+# Optional Multi-Account Extensions (Keep false for Single-Account Simulation)
+variable "enable_organizations" {
+  type        = bool
+  description = "Phase 7 Optional: Create AWS Organization, OUs, and SCP guardrails (Standalone root only)"
+  default     = false
 }
 
 variable "enable_transit_gateway" {
   type        = bool
-  description = "Enable Central Transit Gateway in Shared Services"
-  default     = true
+  description = "Phase 7 Optional: Provision Central Transit Gateway (~$0.05/hr - off by default for simulation)"
+  default     = false
 }
 
+# ------------------------------------------------------------------------------
+# PHASE 1: ACCOUNT PREPARATION & CONTEXT
+# ------------------------------------------------------------------------------
 data "aws_caller_identity" "current" {}
 data "aws_region" "current" {}
 
@@ -77,181 +126,34 @@ resource "random_string" "suffix" {
 locals {
   account_id = data.aws_caller_identity.current.account_id
   region     = data.aws_region.current.name
-  prefix     = "alz-${var.environment}"
+  prefix     = "p08-${var.environment}"
+}
+
+# Harden IAM Account Password Policy (Zero cost)
+resource "aws_iam_account_password_policy" "strict" {
+  minimum_password_length        = 14
+  require_lowercase_characters   = true
+  require_uppercase_characters   = true
+  require_numbers                = true
+  require_symbols                = true
+  allow_users_to_change_password = true
+  max_password_age               = 90
+  password_reuse_prevention      = 5
 }
 
 # ------------------------------------------------------------------------------
-# 1. AWS ORGANIZATIONS & ORGANIZATIONAL UNITS (OUs)
-# ------------------------------------------------------------------------------
-# Optional Root Org creation (skipped if account is member of an org)
-resource "aws_organizations_organization" "org" {
-  count                         = var.create_organization ? 1 : 0
-  aws_service_access_principals = [
-    "cloudtrail.amazonaws.com",
-    "config.amazonaws.com",
-    "guardduty.amazonaws.com",
-    "securityhub.amazonaws.com",
-    "sso.amazonaws.com"
-  ]
-  feature_set                   = "ALL"
-  enabled_policy_types          = ["SERVICE_CONTROL_POLICY", "TAG_POLICY"]
-}
-
-# Core Organizational Units
-# If existing org, reference root ID; else use created org root
-data "aws_organizations_organization" "existing" {
-  count = var.create_organization ? 0 : 1
-}
-
-locals {
-  root_id = var.create_organization ? aws_organizations_organization.org[0].roots[0].id : try(data.aws_organizations_organization.existing[0].roots[0].id, "r-dummy-root")
-}
-
-# Security OU (Houses Log Archive & Security Tooling accounts)
-resource "aws_organizations_organizational_unit" "security_ou" {
-  count     = local.root_id != "r-dummy-root" ? 1 : 0
-  name      = "Security"
-  parent_id = local.root_id
-}
-
-# Infrastructure / Shared Services OU (Houses Network Hub & CI/CD)
-resource "aws_organizations_organizational_unit" "infrastructure_ou" {
-  count     = local.root_id != "r-dummy-root" ? 1 : 0
-  name      = "Infrastructure"
-  parent_id = local.root_id
-}
-
-# Workloads OU (Houses Dev, Staging, Prod application accounts)
-resource "aws_organizations_organizational_unit" "workloads_ou" {
-  count     = local.root_id != "r-dummy-root" ? 1 : 0
-  name      = "Workloads"
-  parent_id = local.root_id
-}
-
-# Sandboxes OU (Isolated developer testing)
-resource "aws_organizations_organizational_unit" "sandbox_ou" {
-  count     = local.root_id != "r-dummy-root" ? 1 : 0
-  name      = "Sandbox"
-  parent_id = local.root_id
-}
-
-# ------------------------------------------------------------------------------
-# 2. SERVICE CONTROL POLICIES (SCPs) - MANDATORY GUARDRAILS
-# ------------------------------------------------------------------------------
-
-# Guardrail 1: Deny Leaving AWS Organization
-resource "aws_organizations_policy" "deny_leave_org" {
-  name        = "ALZ-Deny-Leaving-Organization"
-  description = "Prevents any member account administrator from leaving the AWS Organization"
-  type        = "SERVICE_CONTROL_POLICY"
-
-  content = jsonencode({
-    Version = "2012-10-17"
-    Statement = [
-      {
-        Sid       = "DenyLeaveOrganization"
-        Effect    = "Deny"
-        Action    = [
-          "organizations:LeaveOrganization"
-        ]
-        Resource  = "*"
-      }
-    ]
-  })
-}
-
-# Guardrail 2: Deny Disabling Security Tooling (CloudTrail, GuardDuty, Config)
-resource "aws_organizations_policy" "deny_disabling_security" {
-  name        = "ALZ-Deny-Disabling-Security-Services"
-  description = "Prevents member accounts from disabling or tampering with CloudTrail, Config, and GuardDuty"
-  type        = "SERVICE_CONTROL_POLICY"
-
-  content = jsonencode({
-    Version = "2012-10-17"
-    Statement = [
-      {
-        Sid       = "DenySecurityModifications"
-        Effect    = "Deny"
-        Action    = [
-          "cloudtrail:DeleteTrail",
-          "cloudtrail:StopLogging",
-          "cloudtrail:UpdateTrail",
-          "config:DeleteConfigRule",
-          "config:DeleteConfigurationRecorder",
-          "config:DeleteDeliveryChannel",
-          "config:StopConfigurationRecorder",
-          "guardduty:DeleteDetector",
-          "guardduty:DisassociateFromMasterAccount",
-          "guardduty:UpdateDetector"
-        ]
-        Resource  = "*"
-      }
-    ]
-  })
-}
-
-# Guardrail 3: Region Restriction (Permit only Singapore & US East 1 for Global)
-resource "aws_organizations_policy" "region_restriction" {
-  name        = "ALZ-Enforce-Region-Restriction"
-  description = "Restricts API actions exclusively to approved regions (ap-southeast-1 and us-east-1)"
-  type        = "SERVICE_CONTROL_POLICY"
-
-  content = jsonencode({
-    Version = "2012-10-17"
-    Statement = [
-      {
-        Sid       = "DenyNonApprovedRegions"
-        Effect    = "Deny"
-        NotAction = [
-          "iam:*",
-          "organizations:*",
-          "route53:*",
-          "cloudfront:*",
-          "waf:*",
-          "shield:*",
-          "support:*",
-          "sts:*"
-        ]
-        Resource  = "*"
-        Condition = {
-          StringNotEquals = {
-            "aws:RequestedRegion" = [
-              var.aws_region,
-              "us-east-1" # Required for global IAM/CloudFront STS
-            ]
-          }
-        }
-      }
-    ]
-  })
-}
-
-# Attach SCPs to Root or Workloads OU
-resource "aws_organizations_policy_attachment" "attach_deny_leave" {
-  count     = local.root_id != "r-dummy-root" ? 1 : 0
-  policy_id = aws_organizations_policy.deny_leave_org.id
-  target_id = local.root_id
-}
-
-resource "aws_organizations_policy_attachment" "attach_deny_security" {
-  count     = local.root_id != "r-dummy-root" ? 1 : 0
-  policy_id = aws_organizations_policy.deny_disabling_security.id
-  target_id = local.root_id
-}
-
-# ------------------------------------------------------------------------------
-# 3. LOG ARCHIVE: CENTRAL S3 BUCKET & KMS ENCRYPTION
+# PHASE 2: CENTRALIZED LOGGING (KMS + ENCRYPTED, VERSIONED, PRIVATE S3 BUCKET)
 # ------------------------------------------------------------------------------
 resource "aws_kms_key" "log_archive_key" {
-  description             = "KMS Key for Central Landing Zone Audit & Log Archive"
-  deletion_window_in_days = 30
+  description             = "KMS key for Single-Account Landing Zone Audit & Log Archive"
+  deletion_window_in_days = 7
   enable_key_rotation     = true
 
   policy = jsonencode({
     Version = "2012-10-17"
     Statement = [
       {
-        Sid    = "EnableRootPermissions"
+        Sid    = "EnableRootAccountPermissions"
         Effect = "Allow"
         Principal = {
           AWS = "arn:aws:iam::${local.account_id}:root"
@@ -260,18 +162,21 @@ resource "aws_kms_key" "log_archive_key" {
         Resource = "*"
       },
       {
-        Sid    = "AllowCloudTrailAndConfigEncryption"
+        Sid    = "AllowCloudTrailAndConfigUseOfKey"
         Effect = "Allow"
         Principal = {
           Service = [
             "cloudtrail.amazonaws.com",
-            "config.amazonaws.com"
+            "config.amazonaws.com",
+            "logs.${local.region}.amazonaws.com"
           ]
         }
-        Action   = [
+        Action = [
           "kms:GenerateDataKey*",
           "kms:DescribeKey",
-          "kms:Decrypt"
+          "kms:Encrypt",
+          "kms:Decrypt",
+          "kms:ReEncrypt*"
         ]
         Resource = "*"
       }
@@ -280,13 +185,13 @@ resource "aws_kms_key" "log_archive_key" {
 }
 
 resource "aws_kms_alias" "log_archive_key_alias" {
-  name          = "alias/${local.prefix}-log-archive"
+  name          = "alias/${local.prefix}-log-archive-${random_string.suffix.result}"
   target_key_id = aws_kms_key.log_archive_key.key_id
 }
 
 resource "aws_s3_bucket" "central_log_bucket" {
-  bucket        = "${local.prefix}-central-logs-${local.account_id}-${random_string.suffix.result}"
-  force_destroy = false
+  bucket        = "${local.prefix}-logs-${local.account_id}-${random_string.suffix.result}"
+  force_destroy = var.force_destroy_log_bucket
 }
 
 resource "aws_s3_bucket_versioning" "central_log_versioning" {
@@ -304,6 +209,7 @@ resource "aws_s3_bucket_server_side_encryption_configuration" "central_log_encry
       kms_master_key_id = aws_kms_key.log_archive_key.arn
       sse_algorithm     = "aws:kms"
     }
+    bucket_key_enabled = true
   }
 }
 
@@ -315,6 +221,26 @@ resource "aws_s3_bucket_public_access_block" "central_log_public_block" {
   restrict_public_buckets = true
 }
 
+resource "aws_s3_bucket_lifecycle_configuration" "central_log_lifecycle" {
+  bucket = aws_s3_bucket.central_log_bucket.id
+
+  rule {
+    id     = "archive-and-expire-old-logs"
+    status = "Enabled"
+
+    filter {}
+
+    transition {
+      days          = 30
+      storage_class = "STANDARD_IA"
+    }
+
+    expiration {
+      days = 365
+    }
+  }
+}
+
 resource "aws_s3_bucket_policy" "central_log_policy" {
   bucket = aws_s3_bucket.central_log_bucket.id
 
@@ -322,11 +248,11 @@ resource "aws_s3_bucket_policy" "central_log_policy" {
     Version = "2012-10-17"
     Statement = [
       {
-        Sid       = "EnforceTLSRequestsOnly"
+        Sid       = "DenyInsecureHTTPTransport"
         Effect    = "Deny"
         Principal = "*"
         Action    = "s3:*"
-        Resource  = [
+        Resource = [
           aws_s3_bucket.central_log_bucket.arn,
           "${aws_s3_bucket.central_log_bucket.arn}/*"
         ]
@@ -337,8 +263,8 @@ resource "aws_s3_bucket_policy" "central_log_policy" {
         }
       },
       {
-        Sid       = "AWSCloudTrailAclCheck"
-        Effect    = "Allow"
+        Sid    = "AWSCloudTrailAclCheck"
+        Effect = "Allow"
         Principal = {
           Service = "cloudtrail.amazonaws.com"
         }
@@ -346,13 +272,13 @@ resource "aws_s3_bucket_policy" "central_log_policy" {
         Resource = aws_s3_bucket.central_log_bucket.arn
       },
       {
-        Sid       = "AWSCloudTrailWrite"
-        Effect    = "Allow"
+        Sid    = "AWSCloudTrailWrite"
+        Effect = "Allow"
         Principal = {
           Service = "cloudtrail.amazonaws.com"
         }
         Action   = "s3:PutObject"
-        Resource = "${aws_s3_bucket.central_log_bucket.arn}/*"
+        Resource = "${aws_s3_bucket.central_log_bucket.arn}/AWSLogs/${local.account_id}/*"
         Condition = {
           StringEquals = {
             "s3:x-amz-acl" = "bucket-owner-full-control"
@@ -360,8 +286,8 @@ resource "aws_s3_bucket_policy" "central_log_policy" {
         }
       },
       {
-        Sid       = "AWSConfigBucketPermissionsCheck"
-        Effect    = "Allow"
+        Sid    = "AWSConfigBucketPermissionsCheck"
+        Effect = "Allow"
         Principal = {
           Service = "config.amazonaws.com"
         }
@@ -369,8 +295,8 @@ resource "aws_s3_bucket_policy" "central_log_policy" {
         Resource = aws_s3_bucket.central_log_bucket.arn
       },
       {
-        Sid       = "AWSConfigBucketExistenceCheck"
-        Effect    = "Allow"
+        Sid    = "AWSConfigBucketExistenceCheck"
+        Effect = "Allow"
         Principal = {
           Service = "config.amazonaws.com"
         }
@@ -378,13 +304,13 @@ resource "aws_s3_bucket_policy" "central_log_policy" {
         Resource = aws_s3_bucket.central_log_bucket.arn
       },
       {
-        Sid       = "AWSConfigBucketDelivery"
-        Effect    = "Allow"
+        Sid    = "AWSConfigBucketDelivery"
+        Effect = "Allow"
         Principal = {
           Service = "config.amazonaws.com"
         }
         Action   = "s3:PutObject"
-        Resource = "${aws_s3_bucket.central_log_bucket.arn}/*"
+        Resource = "${aws_s3_bucket.central_log_bucket.arn}/AWSLogs/${local.account_id}/Config/*"
         Condition = {
           StringEquals = {
             "s3:x-amz-acl" = "bucket-owner-full-control"
@@ -396,60 +322,76 @@ resource "aws_s3_bucket_policy" "central_log_policy" {
 }
 
 # ------------------------------------------------------------------------------
-# 4. ORGANIZATIONAL MULTI-REGION AUDIT CLOUDTRAIL
+# PHASE 3: AUDIT LOGGING (CLOUDTRAIL -> S3 + CLOUDWATCH LOGS)
 # ------------------------------------------------------------------------------
-resource "aws_cloudtrail" "organization_trail" {
-  name                          = "${local.prefix}-org-audit-trail"
+resource "aws_cloudwatch_log_group" "cloudtrail_logs" {
+  name              = "/aws/cloudtrail/${local.prefix}"
+  retention_in_days = 14
+}
+
+resource "aws_iam_role" "cloudtrail_cw_role" {
+  name = "${local.prefix}-cloudtrail-cw-role"
+
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect = "Allow"
+        Principal = {
+          Service = "cloudtrail.amazonaws.com"
+        }
+        Action = "sts:AssumeRole"
+      }
+    ]
+  })
+}
+
+resource "aws_iam_role_policy" "cloudtrail_cw_policy" {
+  name = "${local.prefix}-cloudtrail-cw-policy"
+  role = aws_iam_role.cloudtrail_cw_role.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect = "Allow"
+        Action = [
+          "logs:CreateLogStream",
+          "logs:PutLogEvents"
+        ]
+        Resource = "${aws_cloudwatch_log_group.cloudtrail_logs.arn}:*"
+      }
+    ]
+  })
+}
+
+resource "aws_cloudtrail" "baseline_trail" {
+  name                          = "${local.prefix}-audit-trail"
   s3_bucket_name                = aws_s3_bucket.central_log_bucket.id
   include_global_service_events = true
   is_multi_region_trail         = true
   enable_log_file_validation    = true
   kms_key_id                    = aws_kms_key.log_archive_key.arn
-  is_organization_trail         = false # Set to true when running from delegated root master
+  cloud_watch_logs_group_arn    = "${aws_cloudwatch_log_group.cloudtrail_logs.arn}:*"
+  cloud_watch_logs_role_arn     = aws_iam_role.cloudtrail_cw_role.arn
 
   event_selector {
     read_write_type           = "All"
     include_management_events = true
   }
 
-  depends_on = [aws_s3_bucket_policy.central_log_policy]
+  depends_on = [
+    aws_s3_bucket_policy.central_log_policy,
+    aws_iam_role_policy.cloudtrail_cw_policy
+  ]
 }
 
 # ------------------------------------------------------------------------------
-# 5. SECURITY HUB & GUARDDUTY AUTOMATION
-# ------------------------------------------------------------------------------
-resource "aws_guardduty_detector" "primary" {
-  enable = true
-
-  datasources {
-    s3_logs {
-      enable = true
-    }
-    kubernetes {
-      audit_logs {
-        enable = true
-      }
-    }
-    malware_protection {
-      scan_ec2_instance_with_findings {
-        ebs_volumes {
-          enable = true
-        }
-      }
-    }
-  }
-}
-
-resource "aws_securityhub_account" "primary" {
-  enable_default_standards = true
-  control_finding_generator = "SECURITY_CONTROL"
-}
-
-# ------------------------------------------------------------------------------
-# 6. AWS CONFIG: RECORDER, DELIVERY CHANNEL, & CIS CONFORMANCE RULES
+# PHASE 4: CONFIGURATION COMPLIANCE (AWS CONFIG & MANAGED RULES)
 # ------------------------------------------------------------------------------
 resource "aws_iam_role" "config_role" {
-  name = "${local.prefix}-aws-config-role"
+  count = var.enable_aws_config ? 1 : 0
+  name  = "${local.prefix}-aws-config-role"
 
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
@@ -466,13 +408,15 @@ resource "aws_iam_role" "config_role" {
 }
 
 resource "aws_iam_role_policy_attachment" "config_policy" {
-  role       = aws_iam_role.config_role.name
+  count      = var.enable_aws_config ? 1 : 0
+  role       = aws_iam_role.config_role[0].name
   policy_arn = "arn:aws:iam::aws:policy/service-role/AWS_ConfigRole"
 }
 
 resource "aws_config_configuration_recorder" "recorder" {
+  count    = var.enable_aws_config ? 1 : 0
   name     = "${local.prefix}-config-recorder"
-  role_arn = aws_iam_role.config_role.arn
+  role_arn = aws_iam_role.config_role[0].arn
 
   recording_group {
     all_supported                 = true
@@ -481,38 +425,43 @@ resource "aws_config_configuration_recorder" "recorder" {
 }
 
 resource "aws_config_delivery_channel" "channel" {
-  name           = "${local.prefix}-config-delivery-channel"
+  count          = var.enable_aws_config ? 1 : 0
+  name           = "${local.prefix}-config-delivery"
   s3_bucket_name = aws_s3_bucket.central_log_bucket.id
 
   snapshot_delivery_properties {
     delivery_frequency = "TwentyFour_Hours"
   }
 
-  depends_on = [aws_config_configuration_recorder.recorder]
+  depends_on = [
+    aws_config_configuration_recorder.recorder,
+    aws_s3_bucket_policy.central_log_policy
+  ]
 }
 
 resource "aws_config_configuration_recorder_status" "status" {
-  name       = aws_config_configuration_recorder.recorder.name
+  count      = var.enable_aws_config ? 1 : 0
+  name       = aws_config_configuration_recorder.recorder[0].name
   is_enabled = true
   depends_on = [aws_config_delivery_channel.channel]
 }
 
-# Config Rule: S3 Buckets Must Block Public Access
 resource "aws_config_config_rule" "s3_public_read_prohibited" {
-  name        = "s3-bucket-public-read-prohibited"
-  description = "Checks that your Amazon S3 buckets do not allow public read access"
+  count       = var.enable_aws_config ? 1 : 0
+  name        = "${local.prefix}-s3-public-read-prohibited"
+  description = "Checks that Amazon S3 buckets do not allow public read access"
 
   source {
     owner             = "AWS"
     source_identifier = "S3_BUCKET_PUBLIC_READ_PROHIBITED"
   }
 
-  depends_on = [aws_config_configuration_recorder.recorder]
+  depends_on = [aws_config_configuration_recorder_status.status]
 }
 
-# Config Rule: Root Account MFA Enabled
 resource "aws_config_config_rule" "root_mfa_enabled" {
-  name        = "root-account-mfa-enabled"
+  count       = var.enable_aws_config ? 1 : 0
+  name        = "${local.prefix}-root-account-mfa-enabled"
   description = "Checks whether the root user of the AWS account has MFA enabled"
 
   source {
@@ -520,79 +469,216 @@ resource "aws_config_config_rule" "root_mfa_enabled" {
     source_identifier = "ROOT_ACCOUNT_MFA_ENABLED"
   }
 
-  depends_on = [aws_config_configuration_recorder.recorder]
+  depends_on = [aws_config_configuration_recorder_status.status]
 }
 
 # ------------------------------------------------------------------------------
-# 7. SHARED SERVICES: CENTRAL TRANSIT GATEWAY (TGW)
+# PHASE 5: THREAT DETECTION (GUARDDUTY & SECURITY HUB — COST-CONTROLLED)
 # ------------------------------------------------------------------------------
+resource "aws_guardduty_detector" "primary" {
+  count  = var.enable_guardduty ? 1 : 0
+  enable = true
+
+  datasources {
+    s3_logs {
+      enable = true
+    }
+  }
+}
+
+resource "aws_securityhub_account" "primary" {
+  count                     = var.enable_securityhub ? 1 : 0
+  enable_default_standards  = true
+  control_finding_generator = "SECURITY_CONTROL"
+}
+
+# ------------------------------------------------------------------------------
+# PHASE 6: MONITORING & FINOPS (CLOUDWATCH SECURITY ALERTS & AWS BUDGETS)
+# ------------------------------------------------------------------------------
+resource "aws_sns_topic" "security_alerts" {
+  name = "${local.prefix}-security-alerts"
+}
+
+resource "aws_sns_topic_subscription" "security_email" {
+  topic_arn = aws_sns_topic.security_alerts.arn
+  protocol  = "email"
+  endpoint  = var.alert_email
+}
+
+# Detect Root Account Usage in CloudTrail Logs
+resource "aws_cloudwatch_log_metric_filter" "root_account_usage" {
+  name           = "${local.prefix}-root-usage-filter"
+  pattern        = "{ $.userIdentity.type = \"Root\" && $.userIdentity.invokedBy NOT EXISTS && $.eventType != \"AwsServiceEvent\" }"
+  log_group_name = aws_cloudwatch_log_group.cloudtrail_logs.name
+
+  metric_transformation {
+    name      = "RootAccountUsageCount"
+    namespace = "LandingZone/SecurityMetrics"
+    value     = "1"
+  }
+}
+
+resource "aws_cloudwatch_metric_alarm" "root_account_usage_alarm" {
+  alarm_name          = "${local.prefix}-root-account-usage-alarm"
+  alarm_description   = "Triggers whenever AWS Root account performs API/Console actions"
+  comparison_operator = "GreaterThanOrEqualToThreshold"
+  evaluation_periods  = 1
+  metric_name         = "RootAccountUsageCount"
+  namespace           = "LandingZone/SecurityMetrics"
+  period              = 300
+  statistic           = "Sum"
+  threshold           = 1
+  treat_missing_data  = "notBreaching"
+  alarm_actions       = [aws_sns_topic.security_alerts.arn]
+}
+
+# FinOps: Monthly Cost Alert Budget
+resource "aws_budgets_budget" "monthly_cost_guardrail" {
+  count        = var.enable_budgets ? 1 : 0
+  name         = "${local.prefix}-monthly-finops-budget"
+  budget_type  = "COST"
+  limit_amount = var.monthly_budget_limit_usd
+  limit_unit   = "USD"
+  time_unit    = "MONTHLY"
+
+  notification {
+    comparison_operator        = "GREATER_THAN"
+    threshold                  = 80
+    threshold_type             = "PERCENTAGE"
+    notification_type          = "ACTUAL"
+    subscriber_email_addresses = [var.alert_email]
+  }
+
+  notification {
+    comparison_operator        = "GREATER_THAN"
+    threshold                  = 100
+    threshold_type             = "PERCENTAGE"
+    notification_type          = "FORECASTED"
+    subscriber_email_addresses = [var.alert_email]
+  }
+}
+
+# ------------------------------------------------------------------------------
+# PHASE 7 OPTIONAL: MULTI-ACCOUNT ORGANIZATIONS, SCPs & TRANSIT GATEWAY
+# (Disabled by default for Single-Account Landing Zone Simulation)
+# ------------------------------------------------------------------------------
+resource "aws_organizations_organization" "org" {
+  count = var.enable_organizations ? 1 : 0
+  aws_service_access_principals = [
+    "cloudtrail.amazonaws.com",
+    "config.amazonaws.com",
+    "guardduty.amazonaws.com",
+    "securityhub.amazonaws.com"
+  ]
+  feature_set          = "ALL"
+  enabled_policy_types = ["SERVICE_CONTROL_POLICY"]
+}
+
+resource "aws_organizations_organizational_unit" "security_ou" {
+  count     = var.enable_organizations ? 1 : 0
+  name      = "Security"
+  parent_id = aws_organizations_organization.org[0].roots[0].id
+}
+
+resource "aws_organizations_organizational_unit" "workloads_ou" {
+  count     = var.enable_organizations ? 1 : 0
+  name      = "Workloads"
+  parent_id = aws_organizations_organization.org[0].roots[0].id
+}
+
+resource "aws_organizations_policy" "deny_disabling_security" {
+  count       = var.enable_organizations ? 1 : 0
+  name        = "ALZ-Deny-Disabling-Security-Services"
+  description = "Prevents disabling CloudTrail, Config, or GuardDuty"
+  type        = "SERVICE_CONTROL_POLICY"
+
+  content = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Sid    = "DenySecurityModifications"
+        Effect = "Deny"
+        Action = [
+          "cloudtrail:DeleteTrail",
+          "cloudtrail:StopLogging",
+          "config:DeleteConfigurationRecorder",
+          "config:StopConfigurationRecorder",
+          "guardduty:DeleteDetector"
+        ]
+        Resource = "*"
+      }
+    ]
+  })
+}
+
 resource "aws_ec2_transit_gateway" "central_tgw" {
   count                           = var.enable_transit_gateway ? 1 : 0
-  description                     = "Central Hub Transit Gateway for AWS Landing Zone Interconnectivity"
+  description                     = "Central Hub Transit Gateway for Multi-Account Landing Zone"
   amazon_side_asn                 = 64512
   auto_accept_shared_attachments  = "enable"
   default_route_table_association = "enable"
   default_route_table_propagation = "enable"
   dns_support                     = "enable"
-  vpn_ecmp_support                = "enable"
 
   tags = {
     Name = "${local.prefix}-central-tgw"
-    Role = "Network-Hub"
   }
-}
-
-# Resource Access Manager (RAM) Resource Share for TGW cross-account sharing
-resource "aws_ram_resource_share" "tgw_share" {
-  count                     = var.enable_transit_gateway ? 1 : 0
-  name                      = "${local.prefix}-tgw-ram-share"
-  allow_external_principals = false
-
-  tags = {
-    Name = "${local.prefix}-tgw-share"
-  }
-}
-
-resource "aws_ram_resource_association" "tgw_association" {
-  count              = var.enable_transit_gateway ? 1 : 0
-  resource_arn       = aws_ec2_transit_gateway.central_tgw[0].arn
-  resource_share_arn = aws_ram_resource_share.tgw_share[0].arn
 }
 
 # ------------------------------------------------------------------------------
 # OUTPUTS
 # ------------------------------------------------------------------------------
 output "aws_account_id" {
-  description = "Landing Zone Root / Management Account ID"
+  description = "Active AWS Account ID"
   value       = local.account_id
 }
 
 output "aws_region" {
-  description = "Default Landing Zone Region"
+  description = "Target AWS Region"
   value       = local.region
 }
 
 output "central_log_bucket_name" {
-  description = "Central Log Archive S3 Bucket"
+  description = "Phase 2: Central Audit & Log Archive S3 Bucket"
   value       = aws_s3_bucket.central_log_bucket.id
 }
 
+output "kms_key_arn" {
+  description = "Phase 2: KMS Key ARN encrypting logs"
+  value       = aws_kms_key.log_archive_key.arn
+}
+
 output "cloudtrail_arn" {
-  description = "Organizational Audit CloudTrail ARN"
-  value       = aws_cloudtrail.organization_trail.arn
+  description = "Phase 3: Multi-Region CloudTrail ARN"
+  value       = aws_cloudtrail.baseline_trail.arn
+}
+
+output "cloudtrail_log_group" {
+  description = "Phase 3/6: CloudWatch Log Group receiving CloudTrail management events"
+  value       = aws_cloudwatch_log_group.cloudtrail_logs.name
+}
+
+output "aws_config_enabled" {
+  description = "Phase 4: Whether AWS Config Recorder is enabled"
+  value       = var.enable_aws_config
 }
 
 output "guardduty_detector_id" {
-  description = "Primary GuardDuty Detector ID"
-  value       = aws_guardduty_detector.primary.id
+  description = "Phase 5: GuardDuty Detector ID (if enabled)"
+  value       = var.enable_guardduty ? aws_guardduty_detector.primary[0].id : "disabled (cost-safe default)"
 }
 
-output "securityhub_account_id" {
-  description = "Security Hub Account Status ID"
-  value       = aws_securityhub_account.primary.id
+output "securityhub_status" {
+  description = "Phase 5: Security Hub status"
+  value       = var.enable_securityhub ? aws_securityhub_account.primary[0].id : "disabled (cost-safe default)"
 }
 
-output "transit_gateway_id" {
-  description = "Central Hub Transit Gateway ID"
-  value       = var.enable_transit_gateway ? aws_ec2_transit_gateway.central_tgw[0].id : "N/A"
+output "sns_security_alerts_topic" {
+  description = "Phase 6: SNS Topic ARN for security & root-usage alarms"
+  value       = aws_sns_topic.security_alerts.arn
+}
+
+output "finops_budget_name" {
+  description = "Phase 6: AWS Budgets monthly cost alert name"
+  value       = var.enable_budgets ? aws_budgets_budget.monthly_cost_guardrail[0].name : "disabled"
 }
